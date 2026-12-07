@@ -1,4 +1,5 @@
 from typing import Literal
+from datetime import datetime
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -23,3 +24,21 @@ class ChatResponse(BaseModel):
     id: str
     model: str
     message: ChatMessage
+
+
+class CreateTeamRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+
+
+class CreateTeamResponse(BaseModel):
+    team_id: int
+    key_id: int
+    name: str
+    status: str
+    api_key: str
+    key_hint: str
+
+
+class RevokeApiKeyResponse(BaseModel):
+    key_id: int
+    revoked_at: datetime
