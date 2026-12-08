@@ -35,6 +35,7 @@ async def get_current_team(
 
     if api_key is None:
         raise HTTPException(status_code=401, detail=INVALID_API_KEY_MESSAGE)
+    request.state.api_key_id = api_key.id
     if api_key.team.status != "active":
         raise HTTPException(status_code=403, detail="Team is blocked")
 

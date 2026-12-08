@@ -7,7 +7,7 @@ import httpx
 from sqlalchemy import delete, update
 
 from gateway.main import app
-from gateway.models import ApiKey, Team
+from gateway.models import ApiKey, RequestRecord, Team
 from gateway.schemas import ChatMessage
 from gateway.security import create_api_key
 
@@ -56,6 +56,11 @@ class ApiKeyAuthenticationTests(unittest.IsolatedAsyncioTestCase):
 
         async with app.state.session_factory() as session:
             async with session.begin():
+                await session.execute(
+                    delete(RequestRecord).where(
+                        RequestRecord.team_id == self.team_id
+                    )
+                )
                 await session.execute(
                     delete(ApiKey).where(ApiKey.team_id == self.team_id)
                 )

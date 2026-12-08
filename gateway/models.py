@@ -1,6 +1,15 @@
 from datetime import datetime
+from uuid import UUID, uuid4
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, String, func
+from sqlalchemy import (
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Index,
+    String,
+    Uuid,
+    func,
+)
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -58,3 +67,50 @@ class ApiKey(Base):
         nullable=True,
     )
     team: Mapped[Team] = relationship(back_populates="api_keys")
+
+
+class RequestRecord(Base):
+    __tablename__ = "request_records"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN "
+            "('success', 'provider_error', 'rejected', 'client_disconnected')",
+            name="ck_request_records_status",
+        ),
+        Index(
+            "ix_request_records_team_id_created_at",
+            "team_id",
+            "created_at",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        primary_key=True,
+        default=uuid4,
+    )
+    team_id: Mapped[int] = mapped_column(
+        ForeignKey("teams.id", name="fk_request_records_team_id_teams"),
+        nullable=False,
+    )
+    api_key_id: Mapped[int] = mapped_column(
+        ForeignKey("api_keys.id", name="fk_request_records_api_key_id_api_keys"),
+        nullable=False,
+    )
+    model_requested: Mapped[str] = mapped_column(String(255), nullable=False)
+    provider: Mapped[str] = mapped_column(String(64), nullable=False)
+    model_used: Mapped[str] = mapped_column(String(255), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    error_type: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    is_stream: Mapped[bool] = mapped_column(nullable=False, default=False)
+    input_tokens: Mapped[int | None] = mapped_column(nullable=True)
+    output_tokens: Mapped[int | None] = mapped_column(nullable=True)
+    total_tokens: Mapped[int | None] = mapped_column(nullable=True)
+    total_ms: Mapped[int] = mapped_column(nullable=False)
+    provider_ms: Mapped[int] = mapped_column(nullable=False)
+    ttft_ms: Mapped[int | None] = mapped_column(nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )

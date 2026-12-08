@@ -1,5 +1,5 @@
-from typing import Literal
 from datetime import datetime
+from typing import Literal, TypedDict
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -11,6 +11,7 @@ class ChatMessage(BaseModel):
 
 class ChatRequest(BaseModel):
     model: str = Field(min_length=1)
+    stream: bool = False
     messages: list[ChatMessage] = Field(min_length=1)
 
     @model_validator(mode="after")
@@ -24,6 +25,33 @@ class ChatResponse(BaseModel):
     id: str
     model: str
     message: ChatMessage
+
+
+class TextStreamChunk(TypedDict):
+    text: str
+
+
+class FinalStreamChunk(TypedDict):
+    finish_reason: str
+    input_tokens: int
+    output_tokens: int
+    total_tokens: int
+
+
+ChatStreamChunk = TextStreamChunk | FinalStreamChunk
+
+
+class AdminTeamSummary(BaseModel):
+    team_id: int
+    request_count: int
+    error_count: int
+    total_tokens: int | None
+
+
+class AdminSummaryResponse(BaseModel):
+    start: datetime
+    end: datetime
+    teams: list[AdminTeamSummary]
 
 
 class CreateTeamRequest(BaseModel):
