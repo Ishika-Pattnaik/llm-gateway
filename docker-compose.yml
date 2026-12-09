@@ -6,9 +6,74 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-gateway_user}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local_dev_password}
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "${POSTGRES_HOST_PORT:-5432}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\"",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  fake-provider:
+    build:
+      context: .
+      dockerfile: fake_provider/Dockerfile
+    environment:
+      FAKE_PROVIDER_DELAY_MS: ${FAKE_PROVIDER_DELAY_MS:-250}
+      FAKE_PROVIDER_FAILURE_RATE_PERCENT: ${FAKE_PROVIDER_FAILURE_RATE_PERCENT:-0}
+      FAKE_PROVIDER_STREAM_DELAY_MS: ${FAKE_PROVIDER_STREAM_DELAY_MS:-100}
+      FAKE_PROVIDER_STREAM_FAILURE_AFTER_PIECES: ${FAKE_PROVIDER_STREAM_FAILURE_AFTER_PIECES:-0}
+    ports:
+      - "${FAKE_PROVIDER_HOST_PORT:-8001}:8001"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/openapi.json', timeout=2)",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  gateway:
+    build:
+      context: .
+      dockerfile: gateway/Dockerfile
+    environment:
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-local-dev-only-change-me}
+      GATEWAY_PROVIDER: ${GATEWAY_PROVIDER:-fake}
+      GATEWAY_PROVIDER_TIMEOUT_SECONDS: ${GATEWAY_PROVIDER_TIMEOUT_SECONDS:-5}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:-llm_gateway}
+      POSTGRES_USER: ${POSTGRES_USER:-gateway_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local_dev_password}
+      FAKE_PROVIDER_URL: http://fake-provider:8001
+    ports:
+      - "${GATEWAY_HOST_PORT:-8000}:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      fake-provider:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
 volumes:
   postgres_data:
