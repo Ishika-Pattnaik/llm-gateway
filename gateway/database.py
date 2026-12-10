@@ -9,7 +9,7 @@ from gateway.config import DATABASE_URL
 
 
 def create_database_engine() -> AsyncEngine:
-    return create_async_engine(DATABASE_URL)
+    return create_async_engine(DATABASE_URL, hide_parameters=True)
 
 
 def create_session_factory(

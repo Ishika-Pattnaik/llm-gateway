@@ -9,26 +9,35 @@ from uuid import uuid4
 import httpx
 from fastapi import (
     BackgroundTasks,
+    Body,
     Depends,
     FastAPI,
     HTTPException,
+    Path,
     Query,
     Request,
 )
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
-from sqlalchemy import case, func, select, text
+from sqlalchemy import case, delete, func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.middleware.base import RequestResponseEndpoint
 from starlette.responses import Response
 
 from gateway.auth import get_current_team
-from gateway.config import GATEWAY_PROVIDER, GATEWAY_PROVIDER_TIMEOUT_SECONDS
+from gateway.config import GATEWAY_PROVIDER_TIMEOUT_SECONDS
 from gateway.database import create_database_engine, create_session_factory
-from gateway.models import ApiKey, RequestRecord, Team
-from gateway.providers.base import ProviderError
-from gateway.providers.registry import provider_adapter
+from gateway.models import ApiKey, ProviderKey, RequestRecord, Route, Team
+from gateway.provider_keys import encrypt_key, get_provider_key
+from gateway.providers.base import ProviderError, ProviderErrorType
+from gateway.providers.registry import create_provider_adapters
 from gateway.request_records import save_request_record
+from gateway.route_service import (
+    ALLOWED_ROUTE_PROVIDERS,
+    RouteSpec,
+    replace_routes,
+    resolve_routes,
+)
 from gateway.schemas import (
     AdminSummaryResponse,
     AdminTeamSummary,
@@ -38,7 +47,13 @@ from gateway.schemas import (
     ChatStreamChunk,
     CreateTeamRequest,
     CreateTeamResponse,
+    ProviderKeyListItem,
+    ProviderKeySetResponse,
     RevokeApiKeyResponse,
+    RouteGroup,
+    RouteInput,
+    RouteResponse,
+    SetProviderKeyRequest,
 )
 from gateway.security import create_api_key, require_admin_token
 
@@ -51,6 +66,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.http_client = httpx.AsyncClient(
         timeout=GATEWAY_PROVIDER_TIMEOUT_SECONDS,
     )
+    app.state.provider_adapters = create_provider_adapters()
     try:
         yield
     finally:
@@ -59,6 +75,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 
 app = FastAPI(title="LLM Gateway", lifespan=lifespan)
+ROUTE_NICKNAME_PATTERN = r"^[a-z0-9][a-z0-9-]{0,63}$"
 
 
 def _request_id_content(request: Request) -> dict[str, str]:
@@ -128,8 +145,11 @@ def _schedule_request_record(
     request: Request,
     background_tasks: BackgroundTasks,
     *,
-    status: Literal["success", "provider_error"],
+    status: Literal["success", "provider_error", "rejected"],
     error_type: str | None = None,
+    input_tokens: int | None = None,
+    output_tokens: int | None = None,
+    total_tokens: int | None = None,
 ) -> None:
     _finish_total_time(request)
     background_tasks.add_task(
@@ -144,9 +164,39 @@ def _schedule_request_record(
         status=status,
         error_type=error_type,
         is_stream=getattr(request.state, "is_stream", False),
-        total_ms=request.state.total_ms,
-        provider_ms=request.state.provider_ms,
+        total_ms=getattr(request.state, "total_ms", None),
+        provider_ms=getattr(request.state, "provider_ms", None),
         ttft_ms=getattr(request.state, "ttft_ms", None),
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        total_tokens=total_tokens,
+    )
+
+
+def _rejected_chat_response(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    *,
+    status_code: int,
+    error_code: str,
+    message: str,
+) -> JSONResponse:
+    _schedule_request_record(
+        request,
+        background_tasks,
+        status="rejected",
+        error_type=error_code,
+    )
+    return JSONResponse(
+        status_code=status_code,
+        content={
+            **_request_id_content(request),
+            "error": {
+                "code": error_code,
+                "message": message,
+            },
+        },
+        background=background_tasks,
     )
 
 
@@ -194,14 +244,14 @@ async def provider_error_handler(
         request,
         background_tasks,
         status="provider_error",
-        error_type=exc.code,
+        error_type=exc.code.value,
     )
     return JSONResponse(
         status_code=exc.status_code,
         content={
             **_request_id_content(request),
             "error": {
-                "code": exc.code,
+                "code": exc.code.value,
                 "message": exc.message,
             }
         },
@@ -299,6 +349,193 @@ async def revoke_api_key(key_id: int, request: Request) -> RevokeApiKeyResponse:
     return response
 
 
+def _validate_provider_key_provider(provider: str) -> None:
+    if provider not in ALLOWED_ROUTE_PROVIDERS or provider == "fake":
+        raise HTTPException(
+            status_code=400,
+            detail="Provider keys are not supported for this provider.",
+        )
+
+
+@app.put(
+    "/admin/teams/{team_id}/provider-keys/{provider}",
+    response_model=ProviderKeySetResponse,
+    dependencies=[Depends(require_admin_token)],
+)
+async def set_team_provider_key(
+    team_id: int,
+    provider: str,
+    payload: SetProviderKeyRequest,
+    request: Request,
+) -> ProviderKeySetResponse:
+    _validate_provider_key_provider(provider)
+
+    async with request.app.state.session_factory() as session:
+        async with session.begin():
+            team = await session.get(Team, team_id)
+            if team is None:
+                raise HTTPException(status_code=404, detail="Team not found.")
+
+            result = await session.execute(
+                select(ProviderKey).where(
+                    ProviderKey.team_id == team_id,
+                    ProviderKey.provider == provider,
+                )
+            )
+            provider_key = result.scalar_one_or_none()
+            if provider_key is None:
+                provider_key = ProviderKey(
+                    team_id=team_id,
+                    provider=provider,
+                    encrypted_key=encrypt_key(payload.api_key),
+                    key_hint=payload.api_key[-4:],
+                )
+                session.add(provider_key)
+            else:
+                provider_key.encrypted_key = encrypt_key(payload.api_key)
+                provider_key.key_hint = payload.api_key[-4:]
+
+            await session.flush()
+            await session.refresh(provider_key)
+            response = ProviderKeySetResponse(
+                provider=provider_key.provider,
+                key_hint=provider_key.key_hint,
+                updated_at=provider_key.updated_at,
+            )
+
+    return response
+
+
+@app.get(
+    "/admin/teams/{team_id}/provider-keys",
+    response_model=list[ProviderKeyListItem],
+    dependencies=[Depends(require_admin_token)],
+)
+async def list_team_provider_keys(
+    team_id: int,
+    request: Request,
+) -> list[ProviderKeyListItem]:
+    async with request.app.state.session_factory() as session:
+        team = await session.get(Team, team_id)
+        if team is None:
+            raise HTTPException(status_code=404, detail="Team not found.")
+
+        result = await session.execute(
+            select(ProviderKey)
+            .where(ProviderKey.team_id == team_id)
+            .order_by(ProviderKey.provider)
+        )
+        return [
+            ProviderKeyListItem(
+                provider=provider_key.provider,
+                key_hint=provider_key.key_hint,
+                created_at=provider_key.created_at,
+                updated_at=provider_key.updated_at,
+            )
+            for provider_key in result.scalars().all()
+        ]
+
+
+@app.delete(
+    "/admin/teams/{team_id}/provider-keys/{provider}",
+    status_code=204,
+    dependencies=[Depends(require_admin_token)],
+)
+async def delete_team_provider_key(
+    team_id: int,
+    provider: str,
+    request: Request,
+) -> Response:
+    _validate_provider_key_provider(provider)
+
+    async with request.app.state.session_factory() as session:
+        async with session.begin():
+            team = await session.get(Team, team_id)
+            if team is None:
+                raise HTTPException(status_code=404, detail="Team not found.")
+
+            result = await session.execute(
+                delete(ProviderKey).where(
+                    ProviderKey.team_id == team_id,
+                    ProviderKey.provider == provider,
+                )
+            )
+            if not result.rowcount:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Provider key not found.",
+                )
+    return Response(status_code=204)
+
+
+@app.get(
+    "/admin/routes",
+    response_model=list[RouteGroup],
+    dependencies=[Depends(require_admin_token)],
+)
+async def admin_routes(request: Request) -> list[RouteGroup]:
+    async with request.app.state.session_factory() as session:
+        result = await session.execute(
+            select(Route).order_by(Route.nickname, Route.position)
+        )
+        rows = result.scalars().all()
+
+    groups: list[RouteGroup] = []
+    for row in rows:
+        if not groups or groups[-1].nickname != row.nickname:
+            groups.append(RouteGroup(nickname=row.nickname, routes=[]))
+        groups[-1].routes.append(RouteResponse.model_validate(row))
+    return groups
+
+
+@app.put(
+    "/admin/routes/{nickname}",
+    response_model=RouteGroup,
+    dependencies=[Depends(require_admin_token)],
+)
+async def put_admin_routes(
+    request: Request,
+    nickname: Annotated[str, Path(pattern=ROUTE_NICKNAME_PATTERN)],
+    routes: Annotated[list[RouteInput], Body(min_length=1)],
+) -> RouteGroup:
+    specs = [
+        RouteSpec(
+            provider=route.provider,
+            model=route.model,
+            enabled=route.enabled,
+        )
+        for route in routes
+    ]
+    async with request.app.state.session_factory() as session:
+        rows = await replace_routes(session, nickname, specs)
+    return RouteGroup(
+        nickname=nickname,
+        routes=[RouteResponse.model_validate(row) for row in rows],
+    )
+
+
+@app.delete(
+    "/admin/routes/{nickname}",
+    status_code=204,
+    dependencies=[Depends(require_admin_token)],
+)
+async def delete_admin_routes(
+    request: Request,
+    nickname: Annotated[str, Path(pattern=ROUTE_NICKNAME_PATTERN)],
+) -> Response:
+    async with request.app.state.session_factory() as session:
+        async with session.begin():
+            result = await session.execute(
+                delete(Route).where(Route.nickname == nickname)
+            )
+            if not result.rowcount:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Route nickname not found.",
+                )
+    return Response(status_code=204)
+
+
 @app.get(
     "/admin/summary",
     response_model=AdminSummaryResponse,
@@ -380,13 +617,47 @@ async def chat(
     request: ChatRequest,
     http_request: Request,
     background_tasks: BackgroundTasks,
+    http_response: Response,
     _current_team: Team = Depends(get_current_team),
 ) -> ChatResponse | StreamingResponse:
     http_request.state.team_id = _current_team.id
     http_request.state.model_requested = request.model
-    http_request.state.provider = GATEWAY_PROVIDER
+    http_request.state.provider = "unknown"
     http_request.state.model_used = request.model
     http_request.state.is_stream = request.stream
+
+    provider_api_key = None
+    async with http_request.app.state.session_factory() as session:
+        routes = await resolve_routes(session, request.model)
+        if not routes:
+            return _rejected_chat_response(
+                http_request,
+                background_tasks,
+                status_code=404,
+                error_code="model_not_found",
+                message="No route is configured for this model name.",
+            )
+
+        route = routes[0]  # Use only the first route; later routes are for fallback.
+        http_request.state.provider = route.provider
+        http_request.state.model_used = route.model
+
+        if route.provider != "fake":
+            provider_api_key = await get_provider_key(
+                session,
+                _current_team.id,
+                route.provider,
+            )
+            if provider_api_key is None:
+                return _rejected_chat_response(
+                    http_request,
+                    background_tasks,
+                    status_code=400,
+                    error_code="provider_key_missing",
+                    message="Your team has no key configured for this provider.",
+                )
+
+    adapter = http_request.app.state.provider_adapters[route.provider]
 
     if request.stream:
         http_request.state.ttft_ms = None
@@ -394,17 +665,18 @@ async def chat(
         http_request.state.output_tokens = None
         http_request.state.total_tokens = None
         provider_started_at = perf_counter()
-        provider_stream = provider_adapter.stream(
+        provider_stream = adapter.stream(
             request,
             http_request.app.state.http_client,
+            model=route.model,
+            api_key=provider_api_key,
         )
         try:
             first_chunk = await anext(provider_stream)
         except StopAsyncIteration as exc:
             raise ProviderError(
-                code="provider_error",
-                message="The provider returned an empty stream.",
-                status_code=502,
+                ProviderErrorType.UNKNOWN,
+                "The provider returned an empty stream.",
             ) from exc
         finally:
             http_request.state.provider_ms = int(
@@ -429,11 +701,11 @@ async def chat(
                 status = "success"
             except ProviderError as exc:
                 status = "provider_error"
-                error_type = exc.code
+                error_type = exc.code.value
                 yield _encode_sse_event(
                     {
                         "error": {
-                            "code": exc.code,
+                            "code": exc.code.value,
                             "message": exc.message,
                         }
                     }
@@ -460,27 +732,40 @@ async def chat(
         return StreamingResponse(
             stream_events(),
             media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache"},
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Gateway-Provider": route.provider,
+                "X-Gateway-Model": route.model,
+            },
         )
 
     provider_started_at = perf_counter()
     try:
-        assistant_message = await provider_adapter.complete(
+        provider_result = await adapter.complete(
             request,
             http_request.app.state.http_client,
+            model=route.model,
+            api_key=provider_api_key,
         )
     finally:
         http_request.state.provider_ms = int(
             (perf_counter() - provider_started_at) * 1000
         )
 
+    http_response.headers["X-Gateway-Provider"] = route.provider
+    http_response.headers["X-Gateway-Model"] = route.model
+
+    usage = provider_result.usage
     _schedule_request_record(
         http_request,
         background_tasks,
         status="success",
+        input_tokens=usage.input_tokens if usage else None,
+        output_tokens=usage.output_tokens if usage else None,
+        total_tokens=usage.total_tokens if usage else None,
     )
     return ChatResponse(
         id=str(http_request.state.request_id),
         model=request.model,
-        message=assistant_message,
+        message=provider_result.message,
     )

@@ -1,10 +1,35 @@
 import os
 
+from cryptography.fernet import Fernet, MultiFernet
 from sqlalchemy.engine import URL
 
 
 GATEWAY_PROVIDER = os.getenv("GATEWAY_PROVIDER", "fake")
 ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "")
+_provider_key_encryption_secret = os.getenv("PROVIDER_KEY_ENCRYPTION_SECRET")
+if (
+    _provider_key_encryption_secret is None
+    or not _provider_key_encryption_secret.strip()
+):
+    raise RuntimeError("PROVIDER_KEY_ENCRYPTION_SECRET is required.")
+
+_provider_key_values = [
+    value.strip() for value in _provider_key_encryption_secret.split(",")
+]
+if any(not value for value in _provider_key_values):
+    raise RuntimeError(
+        "PROVIDER_KEY_ENCRYPTION_SECRET must contain comma-separated Fernet keys."
+    )
+
+try:
+    PROVIDER_KEY_FERNET = MultiFernet(
+        [Fernet(value.encode("ascii")) for value in _provider_key_values]
+    )
+except (TypeError, ValueError, UnicodeError):
+    raise RuntimeError(
+        "PROVIDER_KEY_ENCRYPTION_SECRET must contain valid Fernet keys."
+    ) from None
+
 FAKE_PROVIDER_URL = os.getenv(
     "FAKE_PROVIDER_URL",
     "http://127.0.0.1:8001",

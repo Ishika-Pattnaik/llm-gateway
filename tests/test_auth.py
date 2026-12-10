@@ -1,5 +1,6 @@
 import unittest
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
@@ -8,7 +9,7 @@ from sqlalchemy import delete, update
 
 from gateway.main import app
 from gateway.models import ApiKey, RequestRecord, Team
-from gateway.schemas import ChatMessage
+from gateway.schemas import ChatMessage, ProviderResult
 from gateway.security import create_api_key
 
 
@@ -21,15 +22,29 @@ class ApiKeyAuthenticationTests(unittest.IsolatedAsyncioTestCase):
             transport=httpx.ASGITransport(app=app),
             base_url="http://test",
         )
-        self.provider_patch = patch(
-            "gateway.main.provider_adapter.complete",
+        self.provider_patch = patch.object(
+            app.state.provider_adapters["fake"],
+            "complete",
             new_callable=AsyncMock,
         )
         self.provider_mock = self.provider_patch.start()
-        self.provider_mock.return_value = ChatMessage(
-            role="assistant",
-            content="Test reply",
+        self.provider_mock.return_value = ProviderResult(
+            message=ChatMessage(
+                role="assistant",
+                content="Test reply",
+            )
         )
+        self.routes_patch = patch(
+            "gateway.main.resolve_routes",
+            new_callable=AsyncMock,
+            return_value=[
+                SimpleNamespace(
+                    provider="fake",
+                    model="fake-model",
+                )
+            ],
+        )
+        self.routes_patch.start()
 
         self.api_key, key_hash, key_hint = create_api_key()
         self.team_id: int
@@ -51,6 +66,7 @@ class ApiKeyAuthenticationTests(unittest.IsolatedAsyncioTestCase):
                 self.key_id = key_record.id
 
     async def asyncTearDown(self) -> None:
+        self.routes_patch.stop()
         self.provider_patch.stop()
         await self.client.aclose()
 
@@ -77,7 +93,7 @@ class ApiKeyAuthenticationTests(unittest.IsolatedAsyncioTestCase):
             "/chat",
             headers=headers,
             json={
-                "model": "tutor-fast",
+                "model": "test-fake",
                 "messages": [{"role": "user", "content": "Hello"}],
             },
         )

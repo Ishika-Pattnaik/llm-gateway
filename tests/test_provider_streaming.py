@@ -19,7 +19,7 @@ class FakeProviderAdapterStreamingTests(unittest.IsolatedAsyncioTestCase):
             base_url="http://fake-provider",
         )
         self.request = ChatRequest(
-            model="tutor-fast",
+            model="test-fake",
             messages=[{"role": "user", "content": "hello world"}],
         )
 
@@ -32,7 +32,12 @@ class FakeProviderAdapterStreamingTests(unittest.IsolatedAsyncioTestCase):
             patch("fake_provider.main.STREAM_DELAY_MS", 0),
             patch("fake_provider.main.STREAM_FAILURE_AFTER_PIECES", 0),
         ):
-            async for chunk in self.adapter.stream(self.request, self.client):
+            async for chunk in self.adapter.stream(
+                self.request,
+                self.client,
+                model="fake-model",
+                api_key=None,
+            ):
                 chunks.append(chunk)
 
         self.assertEqual(
@@ -56,8 +61,13 @@ class FakeProviderAdapterStreamingTests(unittest.IsolatedAsyncioTestCase):
             patch("fake_provider.main.STREAM_FAILURE_AFTER_PIECES", 2),
             self.assertRaises(ProviderError) as error,
         ):
-            async for chunk in self.adapter.stream(self.request, self.client):
+            async for chunk in self.adapter.stream(
+                self.request,
+                self.client,
+                model="fake-model",
+                api_key=None,
+            ):
                 chunks.append(chunk)
 
         self.assertEqual(sum("text" in chunk for chunk in chunks), 2)
-        self.assertEqual(error.exception.code, "provider_error")
+        self.assertEqual(error.exception.code, "unknown")

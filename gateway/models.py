@@ -7,7 +7,9 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     String,
+    Text,
     Uuid,
+    UniqueConstraint,
     func,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
@@ -69,6 +71,40 @@ class ApiKey(Base):
     team: Mapped[Team] = relationship(back_populates="api_keys")
 
 
+class ProviderKey(Base):
+    __tablename__ = "provider_keys"
+    __table_args__ = (
+        UniqueConstraint(
+            "team_id",
+            "provider",
+            name="uq_provider_keys_team_id_provider",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    team_id: Mapped[int] = mapped_column(
+        ForeignKey(
+            "teams.id",
+            name="fk_provider_keys_team_id_teams",
+        ),
+        nullable=False,
+    )
+    provider: Mapped[str] = mapped_column(Text, nullable=False)
+    encrypted_key: Mapped[str] = mapped_column(Text, nullable=False)
+    key_hint: Mapped[str] = mapped_column(String(4), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+
 class RequestRecord(Base):
     __tablename__ = "request_records"
     __table_args__ = (
@@ -113,4 +149,41 @@ class RequestRecord(Base):
         DateTime(timezone=True),
         nullable=False,
         server_default=func.now(),
+    )
+
+
+class Route(Base):
+    __tablename__ = "routes"
+    __table_args__ = (
+        CheckConstraint(
+            "position >= 0",
+            name="ck_routes_position_nonnegative",
+        ),
+        UniqueConstraint(
+            "nickname",
+            "position",
+            name="uq_routes_nickname_position",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    nickname: Mapped[str] = mapped_column(Text, nullable=False)
+    position: Mapped[int] = mapped_column(nullable=False)
+    provider: Mapped[str] = mapped_column(Text, nullable=False)
+    model: Mapped[str] = mapped_column(Text, nullable=False)
+    enabled: Mapped[bool] = mapped_column(
+        nullable=False,
+        default=True,
+        server_default="true",
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
     )
