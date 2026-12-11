@@ -6,6 +6,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Index,
+    JSON,
     String,
     Text,
     Uuid,
@@ -155,26 +156,14 @@ class RequestRecord(Base):
 class Route(Base):
     __tablename__ = "routes"
     __table_args__ = (
-        CheckConstraint(
-            "position >= 0",
-            name="ck_routes_position_nonnegative",
-        ),
-        UniqueConstraint(
-            "nickname",
-            "position",
-            name="uq_routes_nickname_position",
-        ),
+        UniqueConstraint("nickname", name="uq_routes_nickname"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     nickname: Mapped[str] = mapped_column(Text, nullable=False)
-    position: Mapped[int] = mapped_column(nullable=False)
-    provider: Mapped[str] = mapped_column(Text, nullable=False)
-    model: Mapped[str] = mapped_column(Text, nullable=False)
-    enabled: Mapped[bool] = mapped_column(
+    targets: Mapped[list[dict[str, object]]] = mapped_column(
+        JSON,
         nullable=False,
-        default=True,
-        server_default="true",
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

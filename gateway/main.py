@@ -1,9 +1,12 @@
 import asyncio
 import json
+import logging
+import random
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from time import perf_counter
-from typing import Annotated, AsyncIterator, Literal
+from typing import Annotated, AsyncGenerator, AsyncIterator, Literal, TypeVar
 from uuid import uuid4
 
 import httpx
@@ -25,16 +28,36 @@ from starlette.middleware.base import RequestResponseEndpoint
 from starlette.responses import Response
 
 from gateway.auth import get_current_team
-from gateway.config import GATEWAY_PROVIDER_TIMEOUT_SECONDS
+from gateway.config import (
+    BACKOFF_BASE,
+    BACKOFF_MAX,
+    CONNECT_TIMEOUT,
+    FIRST_TOKEN_TIMEOUT,
+    MAX_ATTEMPTS,
+    STREAM_IDLE_TIMEOUT,
+    TOTAL_TIMEOUT,
+)
 from gateway.database import create_database_engine, create_session_factory
+from gateway.errors import (
+    ErrorScope,
+    GatewayError,
+    ProviderAuthError,
+    ProviderRateLimited,
+    ProviderTimeout,
+)
 from gateway.models import ApiKey, ProviderKey, RequestRecord, Route, Team
-from gateway.provider_keys import encrypt_key, get_provider_key
+from gateway.provider_keys import (
+    ProviderKeyDecryptionError,
+    encrypt_key,
+    get_provider_key,
+)
 from gateway.providers.base import ProviderError, ProviderErrorType
 from gateway.providers.registry import create_provider_adapters
 from gateway.request_records import save_request_record
 from gateway.route_service import (
     ALLOWED_ROUTE_PROVIDERS,
     RouteSpec,
+    list_routes,
     replace_routes,
     resolve_routes,
 )
@@ -45,17 +68,133 @@ from gateway.schemas import (
     ChatRequest,
     ChatResponse,
     ChatStreamChunk,
+    ChatTarget,
     CreateTeamRequest,
     CreateTeamResponse,
     ProviderKeyListItem,
     ProviderKeySetResponse,
+    ProviderResult,
     RevokeApiKeyResponse,
     RouteGroup,
     RouteInput,
-    RouteResponse,
+    RouteTargetResponse,
+    RouteTargetsInput,
     SetProviderKeyRequest,
 )
 from gateway.security import create_api_key, require_admin_token
+
+
+logger = logging.getLogger(__name__)
+_T = TypeVar("_T")
+
+
+async def _retry_provider_call(operation: Callable[[], Awaitable[_T]]) -> _T:
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        try:
+            result = await operation()
+        except GatewayError as exc:
+            if not exc.retryable or attempt == MAX_ATTEMPTS:
+                logger.warning(
+                    "attempt %d/%d failed (%s), giving up",
+                    attempt,
+                    MAX_ATTEMPTS,
+                    type(exc).__name__,
+                )
+                raise
+
+            exponential_delay = min(BACKOFF_BASE, BACKOFF_MAX)
+            for _ in range(attempt - 1):
+                if exponential_delay >= BACKOFF_MAX / 2:
+                    exponential_delay = BACKOFF_MAX
+                    break
+                exponential_delay *= 2
+            delay = min(
+                exponential_delay + random.uniform(0, exponential_delay),
+                BACKOFF_MAX,
+            )
+            if isinstance(exc, ProviderRateLimited) and exc.retry_after is not None:
+                delay = max(delay, exc.retry_after)
+
+            logger.warning(
+                "attempt %d/%d failed (%s), waiting %.1fs",
+                attempt,
+                MAX_ATTEMPTS,
+                type(exc).__name__,
+                delay,
+            )
+            await asyncio.sleep(delay)
+        else:
+            logger.info("attempt %d/%d succeeded", attempt, MAX_ATTEMPTS)
+            return result
+
+    raise RuntimeError("Provider retry loop ended unexpectedly.")
+
+
+async def _try_target_chain(
+    targets: Sequence[RouteSpec],
+    operation: Callable[[RouteSpec], Awaitable[_T]],
+) -> tuple[RouteSpec, _T]:
+    provider_down: set[str] = set()
+    failed_models: dict[str, set[str]] = {}
+    failures: list[GatewayError] = []
+    index = 0
+
+    while index < len(targets):
+        target = targets[index]
+        if not target.enabled or target.provider in provider_down:
+            index += 1
+            continue
+
+        try:
+            return target, await operation(target)
+        except GatewayError as exc:
+            failures.append(exc)
+            if exc.scope == ErrorScope.REQUEST:
+                raise
+            if exc.scope == ErrorScope.PROVIDER:
+                provider_down.add(target.provider)
+            elif exc.scope == ErrorScope.MODEL:
+                provider_models = failed_models.setdefault(target.provider, set())
+                provider_models.add(target.model)
+                if len(provider_models) >= 2:
+                    provider_down.add(target.provider)
+
+            next_index = index + 1
+            while next_index < len(targets):
+                next_target = targets[next_index]
+                if (
+                    next_target.enabled
+                    and next_target.provider not in provider_down
+                ):
+                    break
+                next_index += 1
+
+            if next_index < len(targets):
+                logger.warning(
+                    "target %d failed (%s, scope=%s), falling back to target %d",
+                    index + 1,
+                    target.model,
+                    exc.scope.value,
+                    next_index + 1,
+                )
+            index = next_index
+
+    if failures:
+        last_error = failures[-1]
+        raise GatewayError(
+            "All fallback targets failed. "
+            f"Last error: {last_error.message}",
+            code="fallback_exhausted",
+            status_code=502,
+            scope=last_error.scope,
+        ) from last_error
+
+    raise GatewayError(
+        "No enabled targets are configured for this model.",
+        code="model_not_found",
+        status_code=404,
+        scope=ErrorScope.MODEL,
+    )
 
 
 @asynccontextmanager
@@ -64,7 +203,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.db_engine = engine
     app.state.session_factory = create_session_factory(engine)
     app.state.http_client = httpx.AsyncClient(
-        timeout=GATEWAY_PROVIDER_TIMEOUT_SECONDS,
+        timeout=httpx.Timeout(
+            timeout=TOTAL_TIMEOUT,
+            connect=CONNECT_TIMEOUT,
+        ),
     )
     app.state.provider_adapters = create_provider_adapters()
     try:
@@ -106,6 +248,39 @@ def _track_stream_chunk(request: Request, chunk: ChatStreamChunk) -> None:
     request.state.input_tokens = chunk["input_tokens"]
     request.state.output_tokens = chunk["output_tokens"]
     request.state.total_tokens = chunk["total_tokens"]
+
+
+async def _stream_with_timeouts(
+    provider_stream: AsyncGenerator[ChatStreamChunk, None],
+) -> AsyncGenerator[ChatStreamChunk, None]:
+    try:
+        try:
+            chunk = await asyncio.wait_for(
+                anext(provider_stream),
+                timeout=FIRST_TOKEN_TIMEOUT,
+            )
+        except TimeoutError as exc:
+            raise ProviderTimeout(
+                "The provider did not produce its first chunk in time."
+            ) from exc
+
+        yield chunk
+
+        while True:
+            try:
+                chunk = await asyncio.wait_for(
+                    anext(provider_stream),
+                    timeout=STREAM_IDLE_TIMEOUT,
+                )
+            except StopAsyncIteration:
+                return
+            except TimeoutError as exc:
+                raise ProviderTimeout(
+                    "The provider stream was idle for too long."
+                ) from exc
+            yield chunk
+    finally:
+        await provider_stream.aclose()
 
 
 async def _persist_stream_record(
@@ -180,6 +355,7 @@ def _rejected_chat_response(
     status_code: int,
     error_code: str,
     message: str,
+    scope: ErrorScope = ErrorScope.REQUEST,
 ) -> JSONResponse:
     _schedule_request_record(
         request,
@@ -194,6 +370,7 @@ def _rejected_chat_response(
             "error": {
                 "code": error_code,
                 "message": message,
+                "scope": scope.value,
             },
         },
         background=background_tasks,
@@ -230,29 +407,31 @@ async def validation_error_handler(
             "error": {
                 "code": "invalid_request",
                 "message": "Request body does not match the chat format.",
+                "scope": ErrorScope.REQUEST.value,
             }
         },
     )
 
 
-@app.exception_handler(ProviderError)
+@app.exception_handler(GatewayError)
 async def provider_error_handler(
-    request: Request, exc: ProviderError
+    request: Request, exc: GatewayError
 ) -> JSONResponse:
     background_tasks = BackgroundTasks()
     _schedule_request_record(
         request,
         background_tasks,
         status="provider_error",
-        error_type=exc.code.value,
+        error_type=exc.error_code,
     )
     return JSONResponse(
         status_code=exc.status_code,
         content={
             **_request_id_content(request),
             "error": {
-                "code": exc.code.value,
+                "code": exc.error_code,
                 "message": exc.message,
+                "scope": exc.scope.value,
             }
         },
         background=background_tasks,
@@ -269,6 +448,7 @@ async def http_error_handler(request: Request, exc: HTTPException) -> JSONRespon
             "error": {
                 "code": "http_error",
                 "message": str(exc.detail),
+                "scope": ErrorScope.REQUEST.value,
             }
         },
     )
@@ -475,17 +655,18 @@ async def delete_team_provider_key(
 )
 async def admin_routes(request: Request) -> list[RouteGroup]:
     async with request.app.state.session_factory() as session:
-        result = await session.execute(
-            select(Route).order_by(Route.nickname, Route.position)
-        )
-        rows = result.scalars().all()
+        routes = await list_routes(session)
 
-    groups: list[RouteGroup] = []
-    for row in rows:
-        if not groups or groups[-1].nickname != row.nickname:
-            groups.append(RouteGroup(nickname=row.nickname, routes=[]))
-        groups[-1].routes.append(RouteResponse.model_validate(row))
-    return groups
+    return [
+        RouteGroup(
+            nickname=route.nickname,
+            targets=[
+                RouteTargetResponse.model_validate(target)
+                for target in route.targets
+            ],
+        )
+        for route in routes
+    ]
 
 
 @app.put(
@@ -496,8 +677,16 @@ async def admin_routes(request: Request) -> list[RouteGroup]:
 async def put_admin_routes(
     request: Request,
     nickname: Annotated[str, Path(pattern=ROUTE_NICKNAME_PATTERN)],
-    routes: Annotated[list[RouteInput], Body(min_length=1)],
+    route_input: Annotated[RouteTargetsInput | list[RouteInput], Body()],
 ) -> RouteGroup:
+    routes = (
+        route_input.targets
+        if isinstance(route_input, RouteTargetsInput)
+        else route_input
+    )
+    if not routes:
+        raise HTTPException(status_code=422, detail="At least one target is required.")
+
     specs = [
         RouteSpec(
             provider=route.provider,
@@ -507,10 +696,17 @@ async def put_admin_routes(
         for route in routes
     ]
     async with request.app.state.session_factory() as session:
-        rows = await replace_routes(session, nickname, specs)
+        targets = await replace_routes(session, nickname, specs)
     return RouteGroup(
         nickname=nickname,
-        routes=[RouteResponse.model_validate(row) for row in rows],
+        targets=[
+            RouteTargetResponse(
+                provider=target.provider,
+                model=target.model,
+                enabled=target.enabled,
+            )
+            for target in targets
+        ],
     )
 
 
@@ -626,7 +822,8 @@ async def chat(
     http_request.state.model_used = request.model
     http_request.state.is_stream = request.stream
 
-    provider_api_key = None
+    provider_api_keys: dict[str, str | None] = {}
+    provider_key_errors: dict[str, ProviderAuthError] = {}
     async with http_request.app.state.session_factory() as session:
         routes = await resolve_routes(session, request.model)
         if not routes:
@@ -636,28 +833,35 @@ async def chat(
                 status_code=404,
                 error_code="model_not_found",
                 message="No route is configured for this model name.",
+                scope=ErrorScope.MODEL,
             )
 
-        route = routes[0]  # Use only the first route; later routes are for fallback.
-        http_request.state.provider = route.provider
-        http_request.state.model_used = route.model
-
-        if route.provider != "fake":
-            provider_api_key = await get_provider_key(
-                session,
-                _current_team.id,
-                route.provider,
+        if not any(target.enabled for target in routes):
+            return _rejected_chat_response(
+                http_request,
+                background_tasks,
+                status_code=404,
+                error_code="model_not_found",
+                message="No enabled targets are configured for this model.",
+                scope=ErrorScope.MODEL,
             )
-            if provider_api_key is None:
-                return _rejected_chat_response(
-                    http_request,
-                    background_tasks,
-                    status_code=400,
-                    error_code="provider_key_missing",
-                    message="Your team has no key configured for this provider.",
+
+        for target in routes:
+            if not target.enabled or target.provider == "fake":
+                continue
+            if (
+                target.provider in provider_api_keys
+                or target.provider in provider_key_errors
+            ):
+                continue
+            try:
+                provider_api_keys[target.provider] = await get_provider_key(
+                    session,
+                    _current_team.id,
+                    target.provider,
                 )
-
-    adapter = http_request.app.state.provider_adapters[route.provider]
+            except ProviderKeyDecryptionError as exc:
+                provider_key_errors[target.provider] = ProviderAuthError(str(exc))
 
     if request.stream:
         http_request.state.ttft_ms = None
@@ -665,19 +869,54 @@ async def chat(
         http_request.state.output_tokens = None
         http_request.state.total_tokens = None
         provider_started_at = perf_counter()
-        provider_stream = adapter.stream(
-            request,
-            http_request.app.state.http_client,
-            model=route.model,
-            api_key=provider_api_key,
-        )
+
+        async def open_target_stream(
+            target: RouteSpec,
+        ) -> tuple[
+            ChatStreamChunk,
+            AsyncGenerator[ChatStreamChunk, None],
+        ]:
+            http_request.state.provider = target.provider
+            http_request.state.model_used = target.model
+
+            if target.provider in provider_key_errors:
+                raise provider_key_errors[target.provider]
+            provider_api_key = provider_api_keys.get(target.provider)
+            if target.provider != "fake" and provider_api_key is None:
+                raise ProviderAuthError(
+                    "Your team has no key configured for this provider."
+                )
+
+            adapter = http_request.app.state.provider_adapters[target.provider]
+
+            async def first_stream_chunk() -> tuple[
+                ChatStreamChunk,
+                AsyncGenerator[ChatStreamChunk, None],
+            ]:
+                provider_stream = adapter.stream(
+                    request,
+                    http_request.app.state.http_client,
+                    model=target.model,
+                    api_key=provider_api_key,
+                )
+                timed_stream = _stream_with_timeouts(provider_stream)
+                try:
+                    first_chunk = await anext(timed_stream)
+                except StopAsyncIteration as exc:
+                    raise ProviderError(
+                        ProviderErrorType.UNKNOWN,
+                        "The provider returned an empty stream.",
+                    ) from exc
+                return first_chunk, timed_stream
+
+            return await _retry_provider_call(first_stream_chunk)
+
         try:
-            first_chunk = await anext(provider_stream)
-        except StopAsyncIteration as exc:
-            raise ProviderError(
-                ProviderErrorType.UNKNOWN,
-                "The provider returned an empty stream.",
-            ) from exc
+            winning_target, stream_result = await _try_target_chain(
+                routes,
+                open_target_stream,
+            )
+            first_chunk, timed_provider_stream = stream_result
         finally:
             http_request.state.provider_ms = int(
                 (perf_counter() - provider_started_at) * 1000
@@ -694,19 +933,20 @@ async def chat(
             error_type = None
             try:
                 yield _encode_sse_event(dict(first_chunk))
-                async for chunk in provider_stream:
+                async for chunk in timed_provider_stream:
                     _track_stream_chunk(http_request, chunk)
                     yield _encode_sse_event(dict(chunk))
                 yield "data: [DONE]\n\n"
                 status = "success"
-            except ProviderError as exc:
+            except GatewayError as exc:
                 status = "provider_error"
-                error_type = exc.code.value
+                error_type = exc.error_code
                 yield _encode_sse_event(
                     {
                         "error": {
-                            "code": exc.code.value,
+                            "code": exc.error_code,
                             "message": exc.message,
+                            "scope": exc.scope.value,
                         }
                     }
                 )
@@ -717,7 +957,7 @@ async def chat(
                 raise
             finally:
                 try:
-                    await provider_stream.aclose()
+                    await timed_provider_stream.aclose()
                 finally:
                     http_request.state.provider_ms = int(
                         (perf_counter() - provider_started_at) * 1000
@@ -734,26 +974,56 @@ async def chat(
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
-                "X-Gateway-Provider": route.provider,
-                "X-Gateway-Model": route.model,
+                "X-Gateway-Provider": winning_target.provider,
+                "X-Gateway-Model": winning_target.model,
             },
         )
 
     provider_started_at = perf_counter()
     try:
-        provider_result = await adapter.complete(
-            request,
-            http_request.app.state.http_client,
-            model=route.model,
-            api_key=provider_api_key,
+        async def complete_target(target: RouteSpec) -> ProviderResult:
+            http_request.state.provider = target.provider
+            http_request.state.model_used = target.model
+
+            if target.provider in provider_key_errors:
+                raise provider_key_errors[target.provider]
+            provider_api_key = provider_api_keys.get(target.provider)
+            if target.provider != "fake" and provider_api_key is None:
+                raise ProviderAuthError(
+                    "Your team has no key configured for this provider."
+                )
+
+            adapter = http_request.app.state.provider_adapters[target.provider]
+
+            async def complete_provider_call() -> ProviderResult:
+                try:
+                    return await asyncio.wait_for(
+                        adapter.complete(
+                            request,
+                            http_request.app.state.http_client,
+                            model=target.model,
+                            api_key=provider_api_key,
+                        ),
+                        timeout=TOTAL_TIMEOUT,
+                    )
+                except TimeoutError as exc:
+                    raise ProviderTimeout(
+                        "The provider call exceeded its total time limit."
+                    ) from exc
+
+            return await _retry_provider_call(complete_provider_call)
+
+        winning_target, provider_result = await _try_target_chain(
+            routes,
+            complete_target,
         )
     finally:
         http_request.state.provider_ms = int(
             (perf_counter() - provider_started_at) * 1000
         )
 
-    http_response.headers["X-Gateway-Provider"] = route.provider
-    http_response.headers["X-Gateway-Model"] = route.model
+    http_response.headers["X-Gateway-Provider"] = winning_target.provider
+    http_response.headers["X-Gateway-Model"] = winning_target.model
 
     usage = provider_result.usage
     _schedule_request_record(
@@ -768,4 +1038,8 @@ async def chat(
         id=str(http_request.state.request_id),
         model=request.model,
         message=provider_result.message,
+        target=ChatTarget(
+            provider=winning_target.provider,
+            model=winning_target.model,
+        ),
     )

@@ -3,10 +3,14 @@ from collections.abc import AsyncGenerator
 
 import httpx
 
+from gateway.errors import (
+    ProviderConnectionError,
+    ProviderTimeout,
+    provider_error_from_http_status,
+)
 from gateway.providers.base import (
     ProviderError,
     ProviderErrorType,
-    error_type_from_status,
 )
 from gateway.schemas import (
     ChatMessage,
@@ -18,14 +22,6 @@ from gateway.schemas import (
 
 
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
-
-PROVIDER_TIMEOUT = httpx.Timeout(
-    connect=2.0,
-    read=30.0,
-    write=5.0,
-    pool=2.0,
-)
-
 
 class GeminiAdapter:
     def __init__(self, base_url: str = GEMINI_BASE_URL) -> None:
@@ -75,7 +71,6 @@ class GeminiAdapter:
                 f"{self.base_url}/models/{model}:generateContent",
                 headers=self._headers(api_key),
                 json=body,
-                timeout=PROVIDER_TIMEOUT,
             )
             response.raise_for_status()
             try:
@@ -86,17 +81,11 @@ class GeminiAdapter:
                     "Gemini returned invalid JSON.",
                 ) from exc
         except httpx.TimeoutException as exc:
-            raise ProviderError(
-                ProviderErrorType.timeout,
-                "Gemini timed out.",
-            ) from exc
+            raise ProviderTimeout("Gemini timed out.") from exc
         except httpx.RequestError as exc:
-            raise ProviderError(
-                ProviderErrorType.provider_unavailable,
-                "Gemini could not be reached.",
-            ) from exc
+            raise ProviderConnectionError("Gemini could not be reached.") from exc
         except httpx.HTTPStatusError as exc:
-            error_type = error_type_from_status(exc.response.status_code)
+            auth_error = False
             if exc.response.status_code == 400:
                 try:
                     error_body = exc.response.json()
@@ -104,11 +93,12 @@ class GeminiAdapter:
                     error_body = None
                 if isinstance(error_body, dict):
                     rendered_error = json.dumps(error_body)
-                    if "API_KEY_INVALID" in rendered_error:
-                        error_type = ProviderErrorType.provider_auth_failed
-            raise ProviderError(
-                error_type,
-                "Gemini returned an error.",
+                    auth_error = "API_KEY_INVALID" in rendered_error
+            raise provider_error_from_http_status(
+                exc.response.status_code,
+                exc.response.headers,
+                "Gemini",
+                auth_error=auth_error,
             ) from exc
 
         if not isinstance(data, dict):
@@ -201,7 +191,6 @@ class GeminiAdapter:
                 ),
                 headers=self._headers(api_key),
                 json=body,
-                timeout=PROVIDER_TIMEOUT,
             ) as response:
                 response.raise_for_status()
                 async for line in response.aiter_lines():
@@ -273,17 +262,11 @@ class GeminiAdapter:
                             else None
                         )
         except httpx.TimeoutException as exc:
-            raise ProviderError(
-                ProviderErrorType.timeout,
-                "Gemini timed out.",
-            ) from exc
+            raise ProviderTimeout("Gemini timed out.") from exc
         except httpx.RequestError as exc:
-            raise ProviderError(
-                ProviderErrorType.provider_unavailable,
-                "Gemini could not be reached.",
-            ) from exc
+            raise ProviderConnectionError("Gemini could not be reached.") from exc
         except httpx.HTTPStatusError as exc:
-            error_type = error_type_from_status(exc.response.status_code)
+            auth_error = False
             if exc.response.status_code == 400:
                 try:
                     error_body = exc.response.json()
@@ -291,11 +274,12 @@ class GeminiAdapter:
                     error_body = None
                 if isinstance(error_body, dict):
                     rendered_error = json.dumps(error_body)
-                    if "API_KEY_INVALID" in rendered_error:
-                        error_type = ProviderErrorType.provider_auth_failed
-            raise ProviderError(
-                error_type,
-                "Gemini returned an error.",
+                    auth_error = "API_KEY_INVALID" in rendered_error
+            raise provider_error_from_http_status(
+                exc.response.status_code,
+                exc.response.headers,
+                "Gemini",
+                auth_error=auth_error,
             ) from exc
 
         yield {

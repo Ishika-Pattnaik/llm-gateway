@@ -41,6 +41,7 @@ class ApiKeyAuthenticationTests(unittest.IsolatedAsyncioTestCase):
                 SimpleNamespace(
                     provider="fake",
                     model="fake-model",
+                    enabled=True,
                 )
             ],
         )

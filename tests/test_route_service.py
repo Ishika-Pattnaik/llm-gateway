@@ -2,11 +2,10 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
-from gateway.models import Route
 from gateway.route_service import RouteSpec, replace_routes, resolve_routes
-from gateway.schemas import RouteInput
+from gateway.schemas import RouteInput, RouteTargetsInput
 
 
 class AsyncTransaction:
@@ -18,58 +17,47 @@ class AsyncTransaction:
 
 
 class RouteServiceTests(unittest.IsolatedAsyncioTestCase):
-    async def test_resolve_routes_returns_enabled_rows_in_position_order(self) -> None:
-        routes = [
-            Route(nickname="tutor-fast", position=0, provider="gemini", model="m")
-        ]
+    async def test_resolve_routes_returns_targets_in_stored_order(self) -> None:
+        route = SimpleNamespace(
+            targets=[
+                {"provider": "gemini", "model": "m", "enabled": True},
+                {"provider": "fake", "model": "fallback", "enabled": False},
+            ]
+        )
         session = SimpleNamespace(
             execute=AsyncMock(
-                return_value=SimpleNamespace(
-                    scalars=lambda: SimpleNamespace(all=lambda: routes)
-                )
+                return_value=SimpleNamespace(scalar_one_or_none=lambda: route)
             )
         )
 
         resolved = await resolve_routes(session, "tutor-fast")
 
-        self.assertEqual(resolved, routes)
+        self.assertEqual(
+            resolved,
+            [
+                RouteSpec(provider="gemini", model="m"),
+                RouteSpec(provider="fake", model="fallback", enabled=False),
+            ],
+        )
         statement = session.execute.await_args.args[0]
-        self.assertIn("routes.enabled IS true", str(statement))
-        self.assertEqual(len(statement._order_by_clauses), 1)
+        self.assertIn("routes.nickname", str(statement))
 
     async def test_resolve_routes_returns_empty_for_no_enabled_rows(self) -> None:
         session = SimpleNamespace(
             execute=AsyncMock(
-                return_value=SimpleNamespace(
-                    scalars=lambda: SimpleNamespace(all=lambda: [])
-                )
+                return_value=SimpleNamespace(scalar_one_or_none=lambda: None)
             )
         )
 
         self.assertEqual(await resolve_routes(session, "unknown"), [])
 
-    async def test_replace_routes_replaces_in_input_order_in_one_transaction(self) -> None:
-        rows = [
-            Route(nickname="tutor-fast", position=0, provider="gemini", model="one"),
-            Route(
-                nickname="tutor-fast",
-                position=1,
-                provider="fake",
-                model="two",
-                enabled=False,
-            ),
-        ]
+    async def test_replace_routes_creates_ordered_target_list(self) -> None:
         session = SimpleNamespace(
             begin=MagicMock(return_value=AsyncTransaction()),
             execute=AsyncMock(
-                side_effect=[
-                    object(),
-                    SimpleNamespace(
-                        scalars=lambda: SimpleNamespace(all=lambda: rows)
-                    ),
-                ]
+                return_value=SimpleNamespace(scalar_one_or_none=lambda: None)
             ),
-            add_all=MagicMock(),
+            add=MagicMock(),
             flush=AsyncMock(),
         )
 
@@ -82,12 +70,48 @@ class RouteServiceTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
-        self.assertEqual(result, rows)
+        self.assertEqual(
+            result,
+            [
+                RouteSpec(provider="gemini", model="one"),
+                RouteSpec(provider="fake", model="two", enabled=False),
+            ],
+        )
         session.begin.assert_called_once_with()
-        inserted = session.add_all.call_args.args[0]
-        self.assertEqual([route.position for route in inserted], [0, 1])
-        self.assertEqual([route.provider for route in inserted], ["gemini", "fake"])
-        self.assertEqual([route.enabled for route in inserted], [True, False])
+        inserted = session.add.call_args.args[0]
+        self.assertEqual(inserted.nickname, "tutor-fast")
+        self.assertEqual(
+            inserted.targets,
+            [
+                {"provider": "gemini", "model": "one", "enabled": True},
+                {"provider": "fake", "model": "two", "enabled": False},
+            ],
+        )
+
+    async def test_replace_routes_updates_existing_target_list(self) -> None:
+        route = SimpleNamespace(nickname="tutor-fast", targets=[])
+        session = SimpleNamespace(
+            begin=MagicMock(return_value=AsyncTransaction()),
+            execute=AsyncMock(
+                return_value=SimpleNamespace(
+                    scalar_one_or_none=lambda: route,
+                )
+            ),
+            add=MagicMock(),
+            flush=AsyncMock(),
+        )
+
+        await replace_routes(
+            session,
+            "tutor-fast",
+            [RouteSpec(provider="fake", model="replacement")],
+        )
+
+        self.assertEqual(
+            route.targets,
+            [{"provider": "fake", "model": "replacement", "enabled": True}],
+        )
+        session.add.assert_not_called()
 
     async def test_replace_routes_rejects_empty_list(self) -> None:
         session = SimpleNamespace()
@@ -100,6 +124,29 @@ class RouteServiceTests(unittest.IsolatedAsyncioTestCase):
             RouteInput(provider="other", model="model")
         with self.assertRaises(ValidationError):
             RouteInput(provider="fake", model="   ")
+
+    def test_route_targets_input_requires_at_least_one_target(self) -> None:
+        with self.assertRaises(ValidationError):
+            RouteTargetsInput(targets=[])
+        self.assertEqual(
+            RouteTargetsInput(
+                targets=[{"provider": "fake", "model": "model"}]
+            ).targets[0].model,
+            "model",
+        )
+
+    def test_route_request_accepts_wrapped_and_legacy_target_lists(self) -> None:
+        request_adapter = TypeAdapter(RouteTargetsInput | list[RouteInput])
+        target = {"provider": "fake", "model": "model"}
+
+        self.assertIsInstance(
+            request_adapter.validate_python({"targets": [target]}),
+            RouteTargetsInput,
+        )
+        self.assertEqual(
+            request_adapter.validate_python([target]),
+            [RouteInput(**target)],
+        )
 
 
 if __name__ == "__main__":

@@ -4,24 +4,20 @@ from collections.abc import AsyncGenerator
 import httpx
 from pydantic import BaseModel, ValidationError
 
+from gateway.errors import (
+    ProviderConnectionError,
+    ProviderTimeout,
+    provider_error_from_http_status,
+)
 from gateway.providers.base import (
     ProviderError,
     ProviderErrorType,
-    error_type_from_status,
 )
 from gateway.schemas import (
     ChatMessage,
     ChatRequest,
     ChatStreamChunk,
     ProviderResult,
-)
-
-
-PROVIDER_TIMEOUT = httpx.Timeout(
-    connect=2.0,
-    read=30.0,
-    write=5.0,
-    pool=2.0,
 )
 
 
@@ -41,7 +37,7 @@ class FakeProviderAdapter:
         model: str,
         api_key: str | None,
     ) -> ProviderResult:
-        del model, api_key
+        del api_key
         user_message = next(
             message.content
             for message in reversed(request.messages)
@@ -51,25 +47,21 @@ class FakeProviderAdapter:
         try:
             response = await client.post(
                 f"{self.base_url}/chat",
-                json={"message": user_message},
-                timeout=PROVIDER_TIMEOUT,
+                json={"message": user_message, "model": model},
             )
             response.raise_for_status()
             provider_response = FakeProviderResponse.model_validate(response.json())
         except httpx.TimeoutException as exc:
-            raise ProviderError(
-                ProviderErrorType.timeout,
-                "The fake provider timed out.",
-            ) from exc
+            raise ProviderTimeout("The fake provider timed out.") from exc
         except httpx.RequestError as exc:
-            raise ProviderError(
-                ProviderErrorType.provider_unavailable,
-                "The fake provider could not be reached.",
+            raise ProviderConnectionError(
+                "The fake provider could not be reached."
             ) from exc
         except httpx.HTTPStatusError as exc:
-            raise ProviderError(
-                error_type_from_status(exc.response.status_code),
-                "The fake provider returned an error.",
+            raise provider_error_from_http_status(
+                exc.response.status_code,
+                exc.response.headers,
+                "The fake provider",
             ) from exc
         except (json.JSONDecodeError, ValidationError) as exc:
             raise ProviderError(
@@ -89,7 +81,7 @@ class FakeProviderAdapter:
         model: str,
         api_key: str | None,
     ) -> AsyncGenerator[ChatStreamChunk, None]:
-        del model, api_key
+        del api_key
         user_message = next(
             message.content
             for message in reversed(request.messages)
@@ -101,8 +93,7 @@ class FakeProviderAdapter:
             async with client.stream(
                 "POST",
                 f"{self.base_url}/chat/stream",
-                json={"message": user_message},
-                timeout=PROVIDER_TIMEOUT,
+                json={"message": user_message, "model": model},
             ) as response:
                 response.raise_for_status()
                 async for line in response.aiter_lines():
@@ -170,19 +161,16 @@ class FakeProviderAdapter:
                         final_received = True
                         break
         except httpx.TimeoutException as exc:
-            raise ProviderError(
-                ProviderErrorType.timeout,
-                "The fake provider timed out.",
-            ) from exc
+            raise ProviderTimeout("The fake provider timed out.") from exc
         except httpx.RequestError as exc:
-            raise ProviderError(
-                ProviderErrorType.provider_unavailable,
-                "The fake provider could not be reached.",
+            raise ProviderConnectionError(
+                "The fake provider could not be reached."
             ) from exc
         except httpx.HTTPStatusError as exc:
-            raise ProviderError(
-                error_type_from_status(exc.response.status_code),
-                "The fake provider returned an error.",
+            raise provider_error_from_http_status(
+                exc.response.status_code,
+                exc.response.headers,
+                "The fake provider",
             ) from exc
 
         if not final_received:

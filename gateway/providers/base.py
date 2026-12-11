@@ -4,6 +4,7 @@ from typing import Protocol
 
 from httpx import AsyncClient
 
+from gateway.errors import ErrorScope, GatewayError
 from gateway.schemas import ChatRequest, ChatStreamChunk, ProviderResult
 
 
@@ -51,27 +52,34 @@ class ProviderAdapter(Protocol):
     ) -> AsyncGenerator[ChatStreamChunk, None]: ...
 
 
-class ProviderError(Exception):
+class ProviderError(GatewayError):
     def __init__(self, code: ProviderErrorType, message: str) -> None:
-        super().__init__(message)
-        self.code = code
-        self.message = message
-
-    @property
-    def retryable(self) -> bool:
-        return self.code in (
-            ProviderErrorType.rate_limited,
-            ProviderErrorType.provider_unavailable,
-            ProviderErrorType.timeout,
-        )
-
-    @property
-    def status_code(self) -> int:
-        return {
+        status_code = {
             ProviderErrorType.rate_limited: 429,
             ProviderErrorType.provider_unavailable: 503,
             ProviderErrorType.timeout: 504,
             ProviderErrorType.bad_request: 400,
             ProviderErrorType.provider_auth_failed: 502,
             ProviderErrorType.unknown: 502,
-        }[self.code]
+        }[code]
+        retryable = code in (
+            ProviderErrorType.rate_limited,
+            ProviderErrorType.provider_unavailable,
+            ProviderErrorType.timeout,
+        )
+        scope = {
+            ProviderErrorType.rate_limited: ErrorScope.MODEL,
+            ProviderErrorType.provider_unavailable: ErrorScope.MODEL,
+            ProviderErrorType.timeout: ErrorScope.MODEL,
+            ProviderErrorType.bad_request: ErrorScope.REQUEST,
+            ProviderErrorType.provider_auth_failed: ErrorScope.KEY,
+            ProviderErrorType.unknown: ErrorScope.MODEL,
+        }[code]
+        super().__init__(
+            message,
+            code=code.value,
+            status_code=status_code,
+            retryable=retryable,
+            scope=scope,
+        )
+        self.code = code

@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Literal, TypedDict
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from gateway.route_service import ALLOWED_ROUTE_PROVIDERS
 
@@ -23,10 +23,16 @@ class ChatRequest(BaseModel):
         return self
 
 
+class ChatTarget(BaseModel):
+    provider: str
+    model: str
+
+
 class ChatResponse(BaseModel):
     id: str
     model: str
     message: ChatMessage
+    target: ChatTarget
 
 
 class Usage(BaseModel):
@@ -107,22 +113,19 @@ class RouteInput(BaseModel):
         return value
 
 
-class RouteResponse(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
+class RouteTargetsInput(BaseModel):
+    targets: list[RouteInput] = Field(min_length=1)
 
-    id: int
-    nickname: str
-    position: int
+
+class RouteTargetResponse(BaseModel):
     provider: str
     model: str
     enabled: bool
-    created_at: datetime
-    updated_at: datetime
 
 
 class RouteGroup(BaseModel):
     nickname: str
-    routes: list[RouteResponse]
+    targets: list[RouteTargetResponse]
 
 
 class SetProviderKeyRequest(BaseModel):

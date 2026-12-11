@@ -62,6 +62,7 @@ class ChatRequestIdTests(unittest.IsolatedAsyncioTestCase):
                 SimpleNamespace(
                     provider="fake",
                     model="fake-model",
+                    enabled=True,
                 )
             ],
         )
@@ -143,7 +144,9 @@ class ChatRequestIdTests(unittest.IsolatedAsyncioTestCase):
             },
         )
 
-        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.status_code, 502)
+        self.assertEqual(response.json()["error"]["code"], "fallback_exhausted")
+        self.assertEqual(response.json()["error"]["scope"], "model")
         request_id = UUID(response.json()["id"])
         self.assertEqual(response.headers["X-Request-ID"], str(request_id))
         self.save_mock.assert_awaited_once()
@@ -153,7 +156,7 @@ class ChatRequestIdTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(
             self.save_mock.await_args.kwargs["error_type"],
-            "provider_unavailable",
+            "fallback_exhausted",
         )
 
     async def test_invalid_request_includes_request_id(self) -> None:
